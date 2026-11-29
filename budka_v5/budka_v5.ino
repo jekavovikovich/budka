@@ -156,10 +156,21 @@ const int8_t  SETPOINT_MAX_C     = 30;
 const int8_t  SETPOINT_DEFAULT_C = 16;
 const int16_t HYSTERESIS_TENTHS  = 5;      // ±0.5°C
 
+// --- циклический нагрев (работа/пауза) в ШТАТНОМ режиме ---
+// Нагрев считается "отработанным" по времени, пока SSR реально включён.
+// Набрав HEAT_WORK_MINUTES - принудительная пауза HEAT_PAUSE_MINUTES (SSR выкл,
+// ЭМР остаётся замкнутым). После паузы термостат работает как обычно.
+// HEAT_WORK_MINUTES = 0 полностью отключает циклирование.
+// Если термостат сам выключил нагрев (достигнута установка) на время не меньше
+// паузы - счётчик работы обнуляется (коврик и так остывал).
+// Не действует в аварийном таймерном режиме (там свои 15/15 минут).
+const uint16_t HEAT_WORK_MINUTES  = 40;
+const uint16_t HEAT_PAUSE_MINUTES = 20;
+
 // --- аварийная температура коврика ---
-const int16_t MAT_TEMP_ALARM_TENTHS = 600; // 60.0°C - выше этого разрыв ЭМР
-                                            // (порог поднят с 48.0°C по решению владельца;
-                                            // ранее плёнка считалась ограниченной 40°C)
+const int16_t MAT_TEMP_ALARM_TENTHS = 450; // 45.0°C - выше этого разрыв ЭМР
+                                            // (порог по решению владельца: был 48, затем 60,
+                                            // теперь 45; плёнка ранее считалась ограниченной 40°C)
 // Перегрев подтверждается несколькими ПОДРЯД свежими чтениями (а не одним) -
 // одиночный выброс из-за наводки не должен навсегда защёлкивать аварию.
 // При опросе раз в TEMP_POLL_INTERVAL_MS (5 с) 2 чтения = ~10 с задержки.
@@ -394,7 +405,7 @@ int8_t  lastShownSetpointValue  = -128; // сентинел, вне диапаз
 bool    lastShownEditingMode    = false;
 bool    lastShownSetpointValid  = false; // false = ещё ни разу не рисовали это поле
 
-int8_t  lastShownSsrState       = -1;    // -1 = ещё не рисовали (валидные значения 0/1)
+int8_t  lastShownSsrState       = -1;    // -1 = ещё не рисовали (валидные значения 0/1/2, 2 = пауза)
 bool    lastShownEmergencyMode  = false; // для перерисовки индикатора "EM!" на строке статуса
 
 uint16_t lastShownAlarmFlags    = 0xFFFF; // сентинел, вне диапазона реальных флагов (0..15)
@@ -410,6 +421,13 @@ unsigned long editingActivityMs = 0; // обновляется при входе
 bool editingSetpoint = false;
 
 bool ssrState = false;   // текущая команда SSR (true = включен нагрев)
+
+// --- циклический нагрев работа/пауза (см. HEAT_WORK_MINUTES) ---
+bool heatPauseActive = false;          // идёт принудительная пауза
+unsigned long heatPauseStartMs = 0;    // начало паузы
+unsigned long heatWorkAccumMs = 0;     // накопленное время работы SSR в текущем цикле
+unsigned long heatLastTickMs = 0;      // для накопления
+unsigned long heatOffSinceMs = 0;      // с какого момента SSR выключен термостатом (0 = нет)
 
 // коды аварий (битовая маска, чтобы можно было хранить несколько одновременно)
 enum AlarmBits : uint8_t {
@@ -1060,6 +1078,16 @@ void updateTempPollStateMachine() {
 // ---------------------------------------------------------------------------
 void updateThermostat() {
   bool newSsrState = ssrState; // по умолчанию - без изменений (гистерезис ничего не решил)
+  unsigned long nowMs = millis();
+
+  // окончание паузы проверяется по реальному времени ВСЕГДА, в любой ветке
+  // ниже - чтобы кратковременный сбой датчика не "сбрасывал" паузу и не
+  // позволял греть дольше положенного
+  if (heatPauseActive && (nowMs - heatPauseStartMs >= (unsigned long)HEAT_PAUSE_MINUTES * 60000UL)) {
+    heatPauseActive = false;
+    heatWorkAccumMs = 0;
+    heatOffSinceMs = 0;
+  }
 
   // "жёсткие" аварии - реальные электрические/тепловые неисправности,
   // при которых нагрев останавливается БЕЗ каких-либо исключений, включая
@@ -1108,17 +1136,38 @@ void updateThermostat() {
     emergencyTimerInitialized = false;
     newSsrState = false;
   } else {
-    // штатный режим - обычный гистерезис по опорному датчику
+    // штатный режим - обычный гистерезис по опорному датчику + цикл работа/пауза
     emergencyModeActive = false;
     emergencyTimerInitialized = false;
 
+    // накопление времени работы (только пока SSR включён)
+    if (ssrState) heatWorkAccumMs += (nowMs - heatLastTickMs);
+
     int16_t setpointTenths = (int16_t)setpointC * 10;
-    if (!ssrState && tempAir < (setpointTenths - HYSTERESIS_TENTHS)) {
-      newSsrState = true;
-    } else if (ssrState && tempAir > (setpointTenths + HYSTERESIS_TENTHS)) {
+    if (heatPauseActive) {
+      newSsrState = false; // принудительная пауза - гистерезис не применяется
+    } else if (HEAT_WORK_MINUTES > 0 &&
+               heatWorkAccumMs >= (unsigned long)HEAT_WORK_MINUTES * 60000UL) {
+      // отработали положенное - уходим в паузу
+      heatPauseActive = true;
+      heatPauseStartMs = nowMs;
       newSsrState = false;
+    } else {
+      if (!ssrState && tempAir < (setpointTenths - HYSTERESIS_TENTHS)) {
+        newSsrState = true;
+      } else if (ssrState && tempAir > (setpointTenths + HYSTERESIS_TENTHS)) {
+        newSsrState = false;
+      }
+      // термостат давно держит нагрев выключенным - цикл начинается заново
+      if (!newSsrState) {
+        if (heatOffSinceMs == 0) heatOffSinceMs = nowMs ? nowMs : 1;
+        if (nowMs - heatOffSinceMs >= (unsigned long)HEAT_PAUSE_MINUTES * 60000UL) heatWorkAccumMs = 0;
+      } else {
+        heatOffSinceMs = 0;
+      }
     }
   }
+  heatLastTickMs = nowMs;
 
   if (newSsrState != ssrState) {
     ssrState = newSsrState;
@@ -1753,12 +1802,13 @@ void updateDisplay() {
   // Перерисовывается и при смене состояния SSR, и при входе/выходе из
   // аварийного таймерного режима - иначе индикатор "EM!" не появится
   // вовремя, если сам ssrState в этот момент не изменился. ---
-  int8_t ssrStateAsInt = ssrState ? 1 : 0;
+  bool pauseShown = heatPauseActive && !emergencyModeActive && !ssrState;
+  int8_t ssrStateAsInt = pauseShown ? 2 : (ssrState ? 1 : 0);
   if (ssrStateAsInt != lastShownSsrState || emergencyModeActive != lastShownEmergencyMode) {
     tft.fillRect(10, 162, 220, 20, TFT_BLACK);
     tft.setCursor(10, 162);
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    tft.print(ssrState ? "HEATING: ON" : "HEATING: OFF");
+    tft.print(pauseShown ? "HEATING: PAUSE" : (ssrState ? "HEATING: ON" : "HEATING: OFF"));
     if (emergencyModeActive) {
       tft.print(" EM!");
     }
@@ -2869,7 +2919,7 @@ void updateNetWatchdog() {
 // Версия ЭТОЙ прошивки - обновляйте вручную перед каждой новой компиляцией
 // и публикацией в репозиторий (простой формат X.Y.Z, сравнение ниже это
 // подразумевает).
-const char* FIRMWARE_VERSION = "1.1.10";
+const char* FIRMWARE_VERSION = "1.1.11";
 
 // Стартовый экран с версией прошивки - переменные состояния объявлены
 // раньше по файлу (см. рядом с lastRenderedMode), т.к. используются в
@@ -3280,6 +3330,7 @@ const char INDEX_HTML[] PROGMEM = R"HTMLPAGE(
   .status { font-size:19px; margin:8px 0 0 0; text-align:center; padding:8px; border-radius:8px; background:#333; font-weight:bold; }
   .status-on { color:#ff5c5c; }
   .status-off { color:#2ecc71; }
+  .status-pause { color:#ffd400; }
   .alarm { color:#111; background:#ffcc00; font-size:15px; margin:5px 0; padding:6px 8px; border-radius:6px; font-weight:bold; }
   .noalarm { color:#2ecc71; text-align:center; padding:4px; font-weight:bold; }
   input[type=range] { width:100%; height:38px; margin:14px 0 6px 0; }
@@ -3338,9 +3389,13 @@ function updateStatus() {
     document.getElementById('mat').textContent = d.mat + (d.matError ? ' ?' : '');
     document.getElementById('current').textContent = d.current + ' А';
     let heatingEl = document.getElementById('heating');
-    heatingEl.textContent = 'Нагрев: ' + (d.heating ? 'ВКЛ' : 'ВЫКЛ') + (d.emergency ? ' (АВАРИЙНЫЙ РЕЖИМ)' : '');
-    heatingEl.classList.toggle('status-on', d.heating);
-    heatingEl.classList.toggle('status-off', !d.heating);
+    let hTxt = d.pause ? ('ПАУЗА, ещё ' + d.heatMin + ' мин')
+             : d.heating ? ('ВКЛ, ' + d.heatMin + ' мин')
+             : 'ВЫКЛ';
+    heatingEl.textContent = 'Нагрев: ' + hTxt + (d.emergency ? ' (АВАРИЙНЫЙ РЕЖИМ)' : '');
+    heatingEl.classList.toggle('status-on', d.heating && !d.pause);
+    heatingEl.classList.toggle('status-pause', !!d.pause);
+    heatingEl.classList.toggle('status-off', !d.heating && !d.pause);
 
     let alarmsBlock = document.getElementById('alarmsBlock');
     if (d.alarms.length === 0) {
@@ -3443,6 +3498,17 @@ void handleRoot() {
   server.send_P(200, "text/html", INDEX_HTML);
 }
 
+// минуты для главной страницы: при паузе - сколько осталось, при работе - сколько отработано
+int heatTimerMinutes() {
+  if (heatPauseActive) {
+    unsigned long total = (unsigned long)HEAT_PAUSE_MINUTES * 60000UL;
+    unsigned long el = millis() - heatPauseStartMs;
+    if (el >= total) return 0;
+    return (int)((total - el + 59999UL) / 60000UL);
+  }
+  return (int)(heatWorkAccumMs / 60000UL);
+}
+
 void handleApiStatus() {
   webTouch();
   const char* alarmTexts[6] = {
@@ -3477,6 +3543,8 @@ void handleApiStatus() {
   json += "\"setpoint\":" + String(setpointC) + ",";
   json += "\"heating\":" + String(ssrState ? "true" : "false") + ",";
   json += "\"emergency\":" + String(emergencyModeActive ? "true" : "false") + ",";
+  json += "\"pause\":" + String((heatPauseActive && !emergencyModeActive && !ssrState) ? "true" : "false") + ",";
+  json += "\"heatMin\":" + String(heatTimerMinutes()) + ",";
   json += "\"current\":\"" + formatHundredths(currentAmpsForDisplay) + "\",";
   json += "\"alarms\":" + alarmsJson + ",";
   json += "\"otaAvailable\":" + String(otaUpdateAvailable ? "true" : "false") + ",";
