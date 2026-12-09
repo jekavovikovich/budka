@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Будка - графики</title>
+<style>
+  body { font-family: sans-serif; background:#111; color:#eee; margin:0; padding:16px; }
+  .card { background:#222; border-radius:12px; padding:16px; margin-bottom:14px; max-width:420px; margin-left:auto; margin-right:auto; }
+  .title { background:#3a3a3a; margin:-16px -16px 14px -16px; padding:16px; text-align:center; border-radius:12px 12px 0 0; font-size:26px; color:#fff; font-weight:bold; }
+  .subtitle { margin:0 0 8px 0; font-size:17px; color:#ccc; }
+  .legend { font-size:13px; margin-bottom:8px; }
+  .legend span { margin-right:14px; }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:4px; }
+  canvas { width:100%; height:auto; display:block; background:#181818; border-radius:8px; }
+  #tempChart, #curChart { cursor:crosshair; touch-action:none; }
+  .info { font-size:12px; color:#777; text-align:center; margin-top:8px; }
+  button { width:100%; padding:16px; font-size:19px; background:#444; color:#fff; border:none; border-radius:10px; margin-top:4px; }
+  button:active { background:#333; }
+  .card button + button { margin-top:10px; }
+  .seg { display:flex; gap:8px; margin-bottom:12px; }
+  .seg button { flex:1; padding:10px; font-size:16px; margin-top:0; background:#333; }
+  .seg button.on { background:#2a6df5; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="title">Будка</div>
+    <div class="seg">
+      <button id="btnDay" class="on" onclick="setRange('day')">24 часа</button>
+      <button id="btnWeek" onclick="setRange('week')">7 дней</button>
+    </div>
+    <h2 class="subtitle">Температуры, &deg;C (<span class="rangeLabel">24 часа</span>)</h2>
+    <div class="legend">
+      <span><span class="dot" style="background:#4da6ff"></span>Снаружи</span>
+      <span><span class="dot" style="background:#fff"></span>Внутри</span>
+      <span><span class="dot" style="background:#ff5c5c"></span>Внизу</span>
+    </div>
+    <canvas id="tempChart" width="600" height="220"></canvas>
+  </div>
+  <div class="card">
+    <h2 class="subtitle">Ток нагревателя, мА (<span class="rangeLabel">24 часа</span>)</h2>
+    <div class="legend">
+      <span><span class="dot" style="background:#ffa64d"></span>Ток</span>
+    </div>
+    <canvas id="curChart" width="600" height="220"></canvas>
+    <div class="info" id="pointsInfo">...</div>
+  </div>
+  <div class="card">
+    <button onclick="location.href='/diag'">Диагностика</button>
+    <button onclick="location.href='/'">Параметры</button>
+  </div>
+<script>
+function drawChart(canvas, seriesList, maxSlots, forcePositive, timeSynced, nowEpoch, hoverX, showLastValueLabel, stepMinutes) {
+  const step = stepMinutes || 1; // минут в одной точке (1 - сутки, 10 - неделя)
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  let minV = Infinity, maxV = -Infinity;
+  let dataCount = 0;
+  seriesList.forEach(function(s) {
+    if (s.data.length > dataCount) dataCount = s.data.length;
+    s.data.forEach(function(v) {
+      if (v !== null) { if (v < minV) minV = v; if (v > maxV) maxV = v; }
+    });
+  });
+  if (minV === Infinity) { minV = 0; maxV = 1; }
+  if (minV === maxV) { minV -= 1; maxV += 1; }
+  const pad = (maxV - minV) * 0.1;
+  minV -= pad; maxV += pad;
+  if (forcePositive && minV < 0) minV = 0; // ток отрицательным не бывает - шкала не должна уходить ниже нуля
+
+  // --- окно по оси X = ФАКТИЧЕСКИ накопленные данные (минуты), не более
+  // ёмкости буфера. Пока данных мало, график "зумируется" под них, показывая
+  // всю ширину холста занятой; когда буфер заполнится полностью (maxSlots,
+  // т.е. 24ч) - окно перестаёт расти, и новые точки начинают вытеснять
+  // старые слева, что и даёт эффект прокрутки "как на осциллографе". ---
+  const windowMinutes = Math.max(step, Math.min(dataCount, maxSlots) * step);
+
+  // --- шаг сетки по времени подбирается под размер окна ---
+  let gridStepMin;
+  if (windowMinutes <= 60) gridStepMin = 10;
+  else if (windowMinutes <= 120) gridStepMin = 15;
+  else if (windowMinutes <= 240) gridStepMin = 30;
+  else if (windowMinutes <= 2880) gridStepMin = 60;
+  else gridStepMin = 1440;
+
+  const marginLeft = 42, marginRight = 8, marginTop = 8, marginBottom = 16;
+  const plotW = w - marginLeft - marginRight;
+  const plotH = h - marginTop - marginBottom;
+
+  // --- горизонтальная сетка + подписи оси Y ---
+  ctx.strokeStyle = '#333';
+  ctx.fillStyle = '#2ecc71';
+  ctx.font = '13px sans-serif';
+  ctx.lineWidth = 1;
+  const gridLines = 4;
+  for (let i = 0; i <= gridLines; i++) {
+    const y = marginTop + plotH * i / gridLines;
+    const val = maxV - (maxV - minV) * i / gridLines;
+    ctx.beginPath();
+    ctx.moveTo(marginLeft, y);
+    ctx.lineTo(w - marginRight, y);
+    ctx.stroke();
+    ctx.fillText(val.toFixed(1), 2, y + 4);
+  }
+
+  // --- вертикальная сетка по времени ---
+  ctx.strokeStyle = '#2a2a2a';
+  ctx.fillStyle = '#2ecc71';
+  ctx.font = '12px sans-serif';
+
+  if (timeSynced && nowEpoch > 0 && windowMinutes > 2880) {
+    // длинное окно (неделя): линии на полуночах, подписи - день недели и число.
+    // Перебор через setDate(-1), а не "минус 86400 с", чтобы переход на
+    // летнее/зимнее время не сдвигал линии.
+    const dayNames = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
+    const windowStartEpoch = nowEpoch - windowMinutes * 60;
+    let day = new Date(nowEpoch * 1000);
+    day.setHours(0, 0, 0, 0);
+    for (let guard = 0; guard < 40; guard++) {
+      const t = Math.floor(day.getTime() / 1000);
+      if (t < windowStartEpoch) break;
+      const x = marginLeft + plotW * (1 - ((nowEpoch - t) / 60) / windowMinutes);
+      ctx.beginPath();
+      ctx.moveTo(x, marginTop);
+      ctx.lineTo(x, marginTop + plotH);
+      ctx.stroke();
+      const lbl = dayNames[day.getDay()] + ' ' + day.getDate();
+      if (x + 2 + ctx.measureText(lbl).width <= w) ctx.fillText(lbl, x + 2, h - 3);
+      day.setDate(day.getDate() - 1);
+      day.setHours(0, 0, 0, 0);
+    }
+  } else if (timeSynced && nowEpoch > 0) {
+    // реальное время известно (NTP) - линии рисуем СТРОГО на ровных часах
+    // (минута = 00), а не через фиксированный шаг назад от "сейчас" - так
+    // линия и её подпись всегда совпадают с началом часа на настенных часах.
+    const windowStartEpoch = nowEpoch - windowMinutes * 60;
+
+    // ближайшая ровная граница часа, которая не позже "сейчас"
+    let boundary = new Date(nowEpoch * 1000);
+    boundary.setMinutes(0, 0, 0);
+    let boundaryEpoch = Math.floor(boundary.getTime() / 1000);
+    if (boundaryEpoch > nowEpoch) boundaryEpoch -= 3600;
+
+    for (let t = boundaryEpoch; t >= windowStartEpoch; t -= 3600) {
+      const m = (nowEpoch - t) / 60; // минут назад от "сейчас"
+      const x = marginLeft + plotW * (1 - m / windowMinutes);
+      ctx.beginPath();
+      ctx.moveTo(x, marginTop);
+      ctx.lineTo(x, marginTop + plotH);
+      ctx.stroke();
+
+      // подпись - только целый час, без минут (они всегда "00")
+      const hourLabel = String(new Date(t * 1000).getHours());
+      ctx.fillText(hourLabel, Math.max(marginLeft, x - 6), h - 3);
+    }
+  } else {
+    // NTP недоступен (нет интернета у Wi-Fi сети) - абсолютное время часов
+    // неизвестно, поэтому оставляем относительную сетку, как раньше
+    const totalLines = Math.floor(windowMinutes / gridStepMin);
+    const labelEvery = Math.max(1, Math.round(totalLines / 6));
+    for (let lineNum = 0; lineNum <= totalLines; lineNum++) {
+      const m = lineNum * gridStepMin;
+      const x = marginLeft + plotW * (1 - m / windowMinutes);
+      ctx.beginPath();
+      ctx.moveTo(x, marginTop);
+      ctx.lineTo(x, marginTop + plotH);
+      ctx.stroke();
+
+      if (lineNum % labelEvery === 0) {
+        let label;
+        if (m === 0) label = 'now';
+        else if (gridStepMin === 1440) label = '-' + (m / 1440) + 'd';
+        else if (m < 60) label = '-' + m + 'm';
+        else label = '-' + (m % 60 === 0 ? (m / 60) : (m / 60).toFixed(1)) + 'h';
+        ctx.fillText(label, Math.max(marginLeft, x - 12), h - 3);
+      }
+    }
+  }
+
+  // --- сами линии данных: самая свежая точка всегда у правого края,
+  // окно = windowMinutes (см. выше). dataCount уже посчитан выше (при
+  // определении minV/maxV) - используем его же, повторно не объявляем. ---
+  seriesList.forEach(function(s) {
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    let started = false;
+    let lastX = null, lastY = null, lastV = null;
+    const n = s.data.length;
+    for (let i = 0; i < n; i++) {
+      const v = s.data[i];
+      const distFromNewest = (n - 1 - i); // 0 = самая свежая точка
+      const x = marginLeft + plotW * (1 - distFromNewest * step / windowMinutes);
+      if (v === null) { started = false; continue; }
+      const y = marginTop + plotH * (1 - (v - minV) / (maxV - minV));
+      if (!started) { ctx.moveTo(x, y); started = true; }
+      else { ctx.lineTo(x, y); }
+      lastX = x; lastY = y; lastV = v;
+    }
+    ctx.stroke();
+
+    // --- подпись значения ПОСЛЕДНЕЙ (самой правой, самой свежей) точки -
+    // всегда видна без наведения, чтобы на телефоне не нужно было "тыкать"
+    // в график ради текущего значения (опционально - см. showLastValueLabel) ---
+    if (lastV !== null && showLastValueLabel !== false) {
+      ctx.beginPath();
+      ctx.arc(lastX, lastY, 3, 0, Math.PI * 2);
+      ctx.fillStyle = s.color;
+      ctx.fill();
+
+      let labelY = lastY - 6;
+      if (labelY < marginTop + 10) labelY = marginTop + 10;
+      if (labelY > marginTop + plotH - 2) labelY = marginTop + plotH - 2;
+
+      ctx.font = 'bold 12px sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText(lastV.toFixed(s.decimals === undefined ? 1 : s.decimals) + (s.unit || ''), w - marginRight - 2, labelY);
+      ctx.textAlign = 'left'; // возвращаем выравнивание по умолчанию для остальной отрисовки
+    }
+  });
+
+  // --- курсор наведения (мышь) / касания (телефон): подпись реального
+  // значения на момент логирования в точке под курсором/пальцем ---
+  if (hoverX !== null && hoverX !== undefined && dataCount > 0) {
+    const relX = Math.min(1, Math.max(0, (hoverX - marginLeft) / plotW));
+    const distFromNewest = Math.round((1 - relX) * windowMinutes / step);
+    const idx = dataCount - 1 - distFromNewest;
+
+    if (idx >= 0 && idx < dataCount) {
+      const cx = marginLeft + plotW * (1 - distFromNewest * step / windowMinutes);
+
+      ctx.save();
+      ctx.strokeStyle = '#999';
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(cx, marginTop);
+      ctx.lineTo(cx, marginTop + plotH);
+      ctx.stroke();
+      ctx.restore();
+
+      let timeLabel;
+      if (timeSynced && nowEpoch > 0) {
+        const ts = new Date((nowEpoch - distFromNewest * step * 60) * 1000);
+        const hh = ('0' + ts.getHours()).slice(-2);
+        const mm = ('0' + ts.getMinutes()).slice(-2);
+        timeLabel = (step > 1 ? ts.getDate() + '.' + ('0' + (ts.getMonth() + 1)).slice(-2) + ' ' : '') + hh + ':' + mm;
+      } else {
+        timeLabel = distFromNewest === 0 ? 'сейчас' : ('-' + (distFromNewest * step) + ' мин');
+      }
+
+      const lines = [timeLabel];
+      seriesList.forEach(function(s) {
+        const v = s.data[idx];
+        if (v === null || v === undefined) return;
+        const y = marginTop + plotH * (1 - (v - minV) / (maxV - minV));
+        ctx.beginPath();
+        ctx.arc(cx, y, 4, 0, Math.PI * 2);
+        ctx.fillStyle = s.color;
+        ctx.fill();
+        ctx.strokeStyle = '#111';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        lines.push((s.label ? s.label + ': ' : '') + v.toFixed(s.decimals === undefined ? 1 : s.decimals) + (s.unit || ''));
+      });
+
+      ctx.font = '12px sans-serif';
+      const lineHeight = 15;
+      let boxW = 0;
+      lines.forEach(function(t) { boxW = Math.max(boxW, ctx.measureText(t).width); });
+      boxW += 12;
+      const boxH = lines.length * lineHeight + 8;
+
+      let boxX = cx + 8;
+      if (boxX + boxW > w - marginRight) boxX = cx - boxW - 8;
+      if (boxX < marginLeft) boxX = marginLeft;
+      const boxY = marginTop + 4;
+
+      ctx.fillStyle = 'rgba(20,20,20,0.92)';
+      ctx.fillRect(boxX, boxY, boxW, boxH);
+      ctx.strokeStyle = '#555';
+      ctx.strokeRect(boxX, boxY, boxW, boxH);
+
+      lines.forEach(function(t, i) {
+        ctx.fillStyle = i === 0 ? '#ccc' : '#fff';
+        ctx.fillText(t, boxX + 6, boxY + 14 + i * lineHeight);
+      });
+    }
+  }
+}
+
+function conv10(arr) {
+  return arr.map(function(v) { return v === -1270 ? null : v / 10; });
+}
+
+// последние полученные с сервера данные истории - хранятся отдельно от
+// самой отрисовки, чтобы при наведении/касании можно было мгновенно
+// перерисовать график (с курсором) БЕЗ повторного похода на сервер
+let lastHistory = null;
+let tempHoverX = null; // X-координата курсора/пальца в системе координат canvas (не CSS-пикселей)
+let curHoverX = null;  // то же для графика тока (подсказка работает на обоих графиках)
+
+function redrawCharts() {
+  if (!lastHistory) return;
+  const d = lastHistory;
+
+  drawChart(document.getElementById('tempChart'), [
+    { data: conv10(d.out), color: '#4da6ff', label: 'Снаружи', unit: '°C', decimals: 1 },
+    { data: conv10(d.air), color: '#fff', label: 'Внутри', unit: '°C', decimals: 1 },
+    { data: conv10(d.mat), color: '#ff5c5c', label: 'Внизу', unit: '°C', decimals: 1 }
+  ], d.maxCount, false, d.timeSynced, d.nowEpoch, tempHoverX, true, d.intervalSec / 60);
+
+  drawChart(document.getElementById('curChart'), [
+    { data: d.currentMa, color: '#ffa64d', label: 'Ток', unit: ' мА', decimals: 0 }
+  ], d.maxCount, true, d.timeSynced, d.nowEpoch, curHoverX, true, d.intervalSec / 60);
+}
+
+// --- накопленная на клиенте история ---
+// Для каждого диапазона ('day' - 24 ч по минутам, 'week' - 7 суток по 10-минутным
+// средним) хранится своя копия. Первый запрос диапазона забирает всю историю,
+// дальше запрашиваются только НОВЫЕ точки (since = сквозной номер последней
+// полученной точки, boot = идентификатор запуска контроллера). Если контроллер
+// перезагрузился или клиент отстал, он сам отвечает полной историей
+// ("full":true), и мы её заменяем.
+let currentRange = 'day';
+const histStore = { day: null, week: null }; // { arrays, total, boot, view }
+let fetchBusy = false, fetchQueued = false;
+
+function appendTrim(dst, src, maxN) {
+  for (let i = 0; i < src.length; i++) dst.push(src[i]);
+  if (dst.length > maxN) dst.splice(0, dst.length - maxN);
+}
+
+// Разбор бинарного ответа /api/history (формат описан в прошивке рядом с
+// HistoryBinHeader): 32 байта заголовка (8 x uint32) и затем четыре массива
+// int16 по count значений - улица, воздух, коврик, ток. Всё little-endian.
+// Читаем через DataView с явным указанием порядка байт, а не Int16Array,
+// чтобы результат не зависел от архитектуры устройства, где открыта страница.
+function parseHistoryBuffer(buf) {
+  if (buf.byteLength < 32) throw new Error('short history response');
+  const dv = new DataView(buf);
+  const d = {
+    total:       dv.getUint32(0, true),
+    boot:        dv.getUint32(4, true),
+    count:       dv.getUint32(8, true),
+    full:        (dv.getUint32(12, true) & 1) !== 0,
+    timeSynced:  (dv.getUint32(12, true) & 2) !== 0,
+    nowEpoch:    dv.getUint32(16, true),
+    intervalSec: dv.getUint32(20, true),
+    maxCount:    dv.getUint32(24, true)
+  };
+  if (buf.byteLength !== 32 + d.count * 8) throw new Error('bad history response size');
+
+  function readChannel(index) {
+    const arr = new Array(d.count);
+    const base = 32 + index * d.count * 2;
+    for (let i = 0; i < d.count; i++) arr[i] = dv.getInt16(base + i * 2, true);
+    return arr;
+  }
+  d.out = readChannel(0);
+  d.air = readChannel(1);
+  d.mat = readChannel(2);
+  d.currentMa = readChannel(3);
+  return d;
+}
+
+function updateInfo(view) {
+  const totalHours = view.count * view.intervalSec / 3600;
+  const span = totalHours >= 48 ? (totalHours / 24).toFixed(1) + ' сут' : totalHours.toFixed(1) + ' ч';
+  const timeStatus = view.timeSynced ? 'время: NTP' : 'время: относительное (нет NTP)';
+  document.getElementById('pointsInfo').textContent = view.count + ' точек (~' + span + '), интервал ' + view.intervalSec + ' с, ' + timeStatus;
+}
+
+function updateGraphs() {
+  // запросы идут строго по одному: иначе два параллельных инкрементальных
+  // запроса с одним и тем же since вернули бы одни и те же точки дважды
+  if (fetchBusy) { fetchQueued = true; return; }
+  fetchBusy = true;
+  const range = currentRange;
+  const st = histStore[range];
+  let query = '?range=' + range;
+  if (st) query += '&since=' + st.total + '&boot=' + st.boot;
+  fetch('/api/history' + query).then(function(r){
+    if (!r.ok) throw new Error('history HTTP ' + r.status);
+    return r.arrayBuffer();
+  }).then(function(buf){
+    const d = parseHistoryBuffer(buf);
+    let arrays;
+    if (d.full || !st) {
+      arrays = { out: d.out, air: d.air, mat: d.mat, currentMa: d.currentMa };
+    } else {
+      arrays = st.arrays;
+      appendTrim(arrays.out, d.out, d.maxCount);
+      appendTrim(arrays.air, d.air, d.maxCount);
+      appendTrim(arrays.mat, d.mat, d.maxCount);
+      appendTrim(arrays.currentMa, d.currentMa, d.maxCount);
+    }
+    const view = {
+      out: arrays.out, air: arrays.air, mat: arrays.mat, currentMa: arrays.currentMa,
+      maxCount: d.maxCount, intervalSec: d.intervalSec,
+      timeSynced: d.timeSynced, nowEpoch: d.nowEpoch,
+      count: arrays.out.length
+    };
+    histStore[range] = { arrays: arrays, total: d.total, boot: d.boot, view: view };
+    if (range === currentRange) {
+      lastHistory = view;
+      redrawCharts();
+      updateInfo(view);
+    }
+  }).catch(function(){ /* связь пропала - повторим на следующем тике */ }).then(function(){
+    fetchBusy = false;
+    if (fetchQueued) { fetchQueued = false; updateGraphs(); }
+  });
+}
+
+function setRange(r) {
+  if (r === currentRange) return;
+  currentRange = r;
+  document.getElementById('btnDay').className = (r === 'day') ? 'on' : '';
+  document.getElementById('btnWeek').className = (r === 'week') ? 'on' : '';
+  const labels = document.getElementsByClassName('rangeLabel');
+  for (let i = 0; i < labels.length; i++) labels[i].textContent = (r === 'day') ? '24 часа' : '7 дней';
+  const st = histStore[r];
+  if (st) {
+    lastHistory = st.view;
+    redrawCharts();
+    updateInfo(st.view);
+  } else {
+    lastHistory = null;
+    ['tempChart', 'curChart'].forEach(function(id) {
+      const c = document.getElementById(id);
+      c.getContext('2d').clearRect(0, 0, c.width, c.height);
+    });
+    document.getElementById('pointsInfo').textContent = '...';
+  }
+  updateGraphs(); // сразу подтянуть свежие точки выбранного диапазона
+}
+
+// --- наведение мышью / касание пальцем: переводим координату события в
+// систему координат canvas (её внутреннее разрешение 600x220 может
+// отличаться от того, как она физически растянута на экране через CSS) и
+// просто перерисовываем график с этой позицией - сами данные уже есть в
+// lastHistory, повторный запрос к серверу не нужен ---
+function attachHoverHandlers(canvas, setHoverX) {
+  function canvasXFromClientX(clientX) {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width;
+    return (clientX - rect.left) * scaleX;
+  }
+
+  canvas.addEventListener('mousemove', function(e) {
+    setHoverX(canvasXFromClientX(e.clientX));
+    redrawCharts();
+  });
+  canvas.addEventListener('mouseleave', function() {
+    setHoverX(null);
+    redrawCharts();
+  });
+
+  canvas.addEventListener('touchstart', function(e) {
+    e.preventDefault(); // не даём странице скроллиться, пока палец на графике
+    setHoverX(canvasXFromClientX(e.touches[0].clientX));
+    redrawCharts();
+  }, { passive: false });
+  canvas.addEventListener('touchmove', function(e) {
+    e.preventDefault();
+    setHoverX(canvasXFromClientX(e.touches[0].clientX));
+    redrawCharts();
+  }, { passive: false });
+  canvas.addEventListener('touchend', function() {
+    setHoverX(null);
+    redrawCharts();
+  });
+}
+
+attachHoverHandlers(document.getElementById('tempChart'), function(x) { tempHoverX = x; });
+attachHoverHandlers(document.getElementById('curChart'), function(x) { curHoverX = x; });
+
+// новая точка истории появляется раз в минуту (HISTORY_SAMPLE_INTERVAL_MS) -
+// чаще опрашивать нет смысла
+setInterval(updateGraphs, 60000);
+updateGraphs();
+
+</script>
+</body>
+</html>

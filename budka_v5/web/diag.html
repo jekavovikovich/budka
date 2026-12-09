@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Будка - диагностика</title>
+<style>
+  body { font-family: sans-serif; background:#111; color:#eee; margin:0; padding:16px; }
+  .card { background:#222; border-radius:12px; padding:16px; margin-bottom:14px; max-width:420px; margin-left:auto; margin-right:auto; }
+  .title { background:#3a3a3a; margin:-16px -16px 14px -16px; padding:16px; text-align:center; border-radius:12px 12px 0 0; font-size:26px; color:#fff; font-weight:bold; }
+  .info { font-size:12px; color:#777; text-align:center; margin-top:8px; }
+  button { width:100%; padding:16px; font-size:19px; background:#444; color:#fff; border:none; border-radius:10px; margin-top:4px; }
+  button:active { background:#333; }
+  .diag .kv { display:flex; justify-content:space-between; gap:12px; font-size:14px; padding:5px 0; border-bottom:1px solid #2c2c2c; }
+  .diag .kv b { font-weight:normal; color:#aaa; }
+  .diag .kv span { text-align:right; }
+  .diag .ev { font-size:13px; color:#ccc; padding:7px 0; border-bottom:1px solid #2c2c2c; line-height:1.4; }
+  .diag .ev strong { color:#fff; }
+  .diag h3 { font-size:15px; color:#ccc; margin:14px 0 4px 0; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="title">Диагностика</div>
+    <div class="diag" id="diagBody">...</div>
+    <div class="info">обновляется раз в 30 секунд</div>
+  </div>
+  <div class="card">
+    <button onclick="location.href='/graphs'">Графики</button>
+  </div>
+  <div class="card">
+    <button id="otaBtn" onclick="manualOtaCheck()">Проверить обновления</button>
+    <div class="info" id="otaMsg">&nbsp;</div>
+    <button id="rstBtn" style="background:#7a2626;margin-top:14px" onclick="manualRestart()">Перезапуск</button>
+    <div class="info" id="rstMsg">&nbsp;</div>
+  </div>
+<script>
+// --- кнопки "Проверить обновления" и "Перезапуск" ---
+function fetchT(url, opts, ms) { // fetch с тайм-аутом: пока контроллер занят/перезагружается, запросы висят
+  const c = new AbortController();
+  const t = setTimeout(function() { c.abort(); }, ms || 4000);
+  opts = opts || {};
+  opts.signal = c.signal;
+  return fetch(url, opts).finally(function() { clearTimeout(t); });
+}
+function setMsg(id, t) { document.getElementById(id).textContent = t; }
+function btn(id, on) { const b = document.getElementById(id); b.disabled = !on; b.style.opacity = on ? '1' : '0.5'; }
+
+function manualOtaCheck() {
+  btn('otaBtn', false);
+  setMsg('otaMsg', 'проверяю наличие новой версии...');
+  fetchT('/api/ota/check', {method: 'POST'}).then(function(r) {
+    if (!r.ok) throw new Error();
+    setTimeout(function() { pollOtaState(0); }, 1000);
+  }).catch(function() { setMsg('otaMsg', 'не удалось запустить проверку'); btn('otaBtn', true); });
+}
+function pollOtaState(n) {
+  fetchT('/api/ota/state').then(function(r) { return r.json(); }).then(function(s) {
+    if (s.state === 1 && n < 30) { setTimeout(function() { pollOtaState(n + 1); }, 1000); return; }
+    btn('otaBtn', true);
+    if (s.state === 2) {
+      setMsg('otaMsg', 'доступна версия ' + s.remote + ' (установлена ' + s.current + ')');
+      if (confirm('Найдена новая прошивка ' + s.remote + ' (сейчас ' + s.current + ').\nУстановить? На время загрузки нагрев выключится, затем контроллер перезагрузится.')) installOta(s.remote);
+    } else if (s.state === 3) {
+      setMsg('otaMsg', 'установлена последняя версия ' + s.current);
+    } else if (s.state === 4) {
+      setMsg('otaMsg', 'ошибка проверки: нет связи с GitHub');
+    } else {
+      setMsg('otaMsg', 'проверка не завершилась, попробуйте ещё раз');
+    }
+  }).catch(function() {
+    if (n < 30) { setTimeout(function() { pollOtaState(n + 1); }, 1000); return; }
+    setMsg('otaMsg', 'нет ответа от контроллера'); btn('otaBtn', true);
+  });
+}
+function installOta(v) {
+  btn('otaBtn', false); btn('rstBtn', false);
+  setMsg('otaMsg', 'загрузка и установка ' + v + '... (до 1-2 минут, не закрывайте страницу)');
+  fetchT('/api/ota/confirm', {method: 'POST'}).then(function(r) {
+    if (!r.ok) throw new Error();
+    waitOtaDone(v, 0);
+  }).catch(function() { setMsg('otaMsg', 'не удалось начать установку'); btn('otaBtn', true); btn('rstBtn', true); });
+}
+function waitOtaDone(v, n) {
+  setTimeout(function() {
+    fetchT('/api/status').then(function(r) { return r.json(); }).then(function(s) {
+      if (s.otaCurrentVersion === v) {
+        setMsg('otaMsg', 'прошивка обновлена до ' + v);
+        setTimeout(function() { location.reload(); }, 2000);
+      } else if (!s.otaInProgress && n >= 3) {
+        setMsg('otaMsg', 'установка не удалась, работает прежняя версия ' + s.otaCurrentVersion);
+        btn('otaBtn', true); btn('rstBtn', true);
+      } else if (n < 60) { waitOtaDone(v, n + 1); }
+      else { setMsg('otaMsg', 'нет ответа от контроллера'); btn('otaBtn', true); btn('rstBtn', true); }
+    }).catch(function() {
+      if (n < 60) { waitOtaDone(v, n + 1); return; }
+      setMsg('otaMsg', 'нет ответа от контроллера'); btn('otaBtn', true); btn('rstBtn', true);
+    });
+  }, 3000);
+}
+
+function manualRestart() {
+  if (!confirm('Перезагрузить контроллер?\nНагрев выключится и снова включится примерно через 30 секунд после запуска.')) return;
+  btn('rstBtn', false); btn('otaBtn', false);
+  setMsg('rstMsg', 'перезагрузка...');
+  fetchT('/api/restart', {method: 'POST'}).then(function(r) {
+    if (!r.ok) throw new Error();
+    setTimeout(function() { waitBack(0); }, 6000);
+  }).catch(function() { setMsg('rstMsg', 'не удалось отправить команду'); btn('rstBtn', true); btn('otaBtn', true); });
+}
+function waitBack(n) {
+  fetchT('/api/status').then(function(r) {
+    if (!r.ok) throw new Error();
+    setMsg('rstMsg', 'контроллер снова в сети');
+    setTimeout(function() { location.reload(); }, 1500);
+  }).catch(function() {
+    if (n < 60) { setTimeout(function() { waitBack(n + 1); }, 3000); return; }
+    setMsg('rstMsg', 'контроллер не отвечает уже 3 минуты'); btn('rstBtn', true); btn('otaBtn', true);
+  });
+}
+
+// --- блок "Диагностика": причина последнего сброса, время работы, журнал
+// перезагрузок (данные отдаёт /api/diag) ---
+const STAGE_NAMES = ['основной цикл', 'кнопки/энкодер', 'Wi-Fi/время', 'проверка версии OTA',
+  'веб-сервер', 'скачивание OTA', 'опрос датчиков', 'датчик тока', 'термостат', 'экран', 'запуск (setup)'];
+const REASON_NAMES = {
+  0: 'неизвестна', 1: 'включение питания', 2: 'сброс по EN', 3: 'программный перезапуск',
+  4: 'сбой программы (паника)', 5: 'зависание прерываний (INT WDT)', 6: 'сторожевой таймер (TASK WDT)',
+  7: 'сторожевой таймер (WDT)', 8: 'выход из сна', 9: 'просадка питания (BROWNOUT)', 10: 'SDIO',
+  11: 'USB', 12: 'JTAG', 13: 'eFuse', 14: 'сбой питания (glitch)', 15: 'зависание процессора'
+};
+const WIFI_REASONS = {
+  2: 'истекла авторизация', 8: 'точка отключила устройство', 15: 'тайм-аут рукопожатия',
+  200: 'потеряны сигналы точки', 201: 'сеть не найдена', 202: 'ошибка аутентификации'
+};
+
+function fmtDur(sec) {
+  if (sec < 60) return sec + ' с';
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  return (d ? d + ' д ' : '') + (d || h ? h + ' ч ' : '') + m + ' мин';
+}
+function fmtTime(epoch) { return new Date(epoch * 1000).toLocaleString('ru-RU'); }
+function reasonName(c) { return REASON_NAMES[c] !== undefined ? REASON_NAMES[c] : ('код ' + c); }
+
+function diagRow(parent, key, value) {
+  const row = document.createElement('div');
+  row.className = 'kv';
+  const k = document.createElement('b'); k.textContent = key;
+  const v = document.createElement('span'); v.textContent = value;
+  row.appendChild(k); row.appendChild(v);
+  parent.appendChild(row);
+}
+
+const ALARM_NAMES = ['перегрев коврика', 'перегрузка по току', 'SSR залип', 'обрыв нагрузки', 'отказ датчика воздуха', 'отказ датчика коврика'];
+const SENSOR_NAMES = ['коврик', 'воздух', 'улица'];
+const OTA_STATES = { '-1': 'нет данных (откат не включён)', 0: 'новая', 1: 'ожидает подтверждения', 2: 'подтверждена', 3: 'неисправна', 4: 'прервана' };
+
+function alarmText(mask) {
+  const out = [];
+  ALARM_NAMES.forEach(function(n, i) { if (mask & (1 << i)) out.push(n); });
+  return out.length ? out.join(', ') : 'нет';
+}
+function t10(v) { return v === -1270 ? '--' : (v / 10).toFixed(1); }
+function kb(v) { return (v / 1024).toFixed(0); }
+
+function eventText(e) {
+  const a = e[3], b = e[4];
+  switch (e[2]) {
+    case 1: return 'Запуск: ' + reasonName(a);
+    case 2: return 'Авария возникла: ' + alarmText(a);
+    case 3: return 'Авария снята: ' + alarmText(a);
+    case 4: return 'Wi-Fi: разрыв, причина ' + (WIFI_REASONS[a] ? WIFI_REASONS[a] + ' (' + a + ')' : 'код ' + a) + (b ? ', был подключён ' + fmtDur(b) : '');
+    case 5: return 'Wi-Fi: подключено, сигнал ' + a + ' дБм (подключение №' + b + ')';
+    case 6: return 'Время синхронизировано (NTP)';
+    case 7: return 'Проверка версии OTA: ' + (a === 1 ? 'успешно' : 'не удалась') + ', ' + b + ' мс';
+    case 8: return 'Датчик «' + SENSOR_NAMES[a] + '»: ' + (b === 85 ? 'ответил 85 °C (датчик перезагрузился по питанию)' : 'нет ответа');
+    case 9: return 'Датчик «' + SENSOR_NAMES[a] + '»: переинициализация №' + b;
+    case 10: return 'Задержка цикла ' + b + ' мс на этапе «' + (STAGE_NAMES[a] !== undefined ? STAGE_NAMES[a] : a) + '»';
+    case 11: return 'Память: новый минимум ' + kb(a) + ' КБ (свободно ' + kb(b) + ' КБ)';
+    case 12: return 'Аварийный таймерный режим ' + (a ? 'включён' : 'выключен');
+    case 13: return 'ЭМР ' + (a ? 'замкнут' : 'разомкнут');
+    case 15: return 'Сеть: шлюз не отвечает ' + b + ' с (потерь подряд ' + a + ')';
+    case 16: return 'Восстановление сети, ступень ' + a + ': ' + ['', 'перезапуск веб-сервера', 'переподключение Wi-Fi', 'полный перезапуск Wi-Fi'][a] + ' (тишина ' + b + ' с)';
+    case 17: return 'Связь со шлюзом восстановилась (после ' + fmtDur(a) + ')';
+    case 14: return 'Энкодер: ' + a + ' невозможных переходов за 10 с (помехи?), всего ' + b;
+    default: return 'Событие ' + e[2] + ' (' + a + ', ' + b + ')';
+  }
+}
+
+function sect(box, title) {
+  const h = document.createElement('h3');
+  h.textContent = title;
+  box.appendChild(h);
+}
+
+function renderDiag(d) {
+  const box = document.getElementById('diagBody');
+  while (box.firstChild) box.removeChild(box.firstChild);
+
+  sect(box, 'Состояние сейчас');
+  diagRow(box, 'Температуры: улица / воздух / коврик', t10(d.st[0]) + ' / ' + t10(d.st[1]) + ' / ' + t10(d.st[2]) + ' °C');
+  diagRow(box, 'Установка', d.st[3] + ' °C');
+  diagRow(box, 'Нагрев', 'SSR ' + (d.st[5] ? 'включён' : 'выключен') + ', ЭМР ' + (d.st[6] ? 'замкнут' : 'разомкнут') + (d.st[8] ? ', аварийный таймерный режим' : ''));
+  diagRow(box, 'Ток нагревателя', d.st[4] + ' мА');
+  diagRow(box, 'Аварии', alarmText(d.st[7]));
+
+  sect(box, 'Работа контроллера');
+  diagRow(box, 'Работает без перезагрузки', fmtDur(d.up) + (d.now ? ' (с ' + fmtTime(d.now - d.up) + ')' : ''));
+  diagRow(box, 'Причина последнего сброса', reasonName(d.rr));
+  diagRow(box, 'Итераций цикла в секунду', d.sy[6]);
+  diagRow(box, 'Самая долгая итерация цикла', d.ml + ' мс');
+  const slow = [];
+  d.sm.forEach(function(ms, i) { if (ms >= 50 && i !== 10) slow.push(STAGE_NAMES[i] + ': ' + ms + ' мс'); });
+  diagRow(box, 'Дольше всего по этапам', slow.length ? slow.join('; ') : 'все этапы быстрее 50 мс');
+  diagRow(box, 'Свободный стек цикла (минимум)', d.sy[5] ? d.sy[5] + ' байт' : 'ещё не измерен');
+  diagRow(box, 'Включений SSR / переключений ЭМР', d.sy[7] + ' / ' + d.sy[8]);
+  diagRow(box, 'Проверка версии (в фоне)', d.oc[0] ? (d.oc[0] + ' раз; последняя ' + d.oc[1] + ' мс, ' + (d.oc[2] === 1 ? 'успешно' : 'не удалась')) : 'ещё не выполнялась');
+  diagRow(box, 'Состояние прошивки (откат OTA)', OTA_STATES[d.sy[9]] !== undefined ? OTA_STATES[d.sy[9]] : ('код ' + d.sy[9]));
+
+  sect(box, 'Память и Wi-Fi');
+  diagRow(box, 'Память: свободно / минимум / крупный блок',
+    kb(d.heap[0]) + ' / ' + kb(d.heap[1]) + ' / ' + kb(d.heap[2]) + ' КБ');
+  diagRow(box, 'Wi-Fi', d.rssi ? (d.rssi + ' дБм, канал ' + d.sy[10] + ', ' + d.ip + ', подключён ' + fmtDur(d.sy[11])) : 'нет связи');
+  diagRow(box, 'Подключений / разрывов', d.wc + ' / ' + d.wd);
+  if (d.wd > 0) diagRow(box, 'Причина последнего разрыва', WIFI_REASONS[d.wr] ? (WIFI_REASONS[d.wr] + ' (' + d.wr + ')') : ('код ' + d.wr));
+
+  sect(box, 'Сеть и веб-сервер');
+  const nw = d.nw; // [работает, метод(1 ping/2 TCP), ответов, потерь, потерь подряд, отклик мс, ответ назад с, ст.1, ст.2, ст.3, посл.восст. назад с, посл.ступень, запросов, посл.запрос назад с, режим сна Wi-Fi]
+  diagRow(box, 'Проверка связи со шлюзом', (nw[0] ? 'работает' : 'не запущена') + ' (' + (nw[1] === 1 ? 'ping' : 'TCP-проба') + (d.gw ? ', шлюз ' + d.gw : '') + ')');
+  diagRow(box, 'Ответов / потерь / подряд', nw[2] + ' / ' + nw[3] + ' / ' + nw[4]);
+  diagRow(box, 'Отклик шлюза', nw[2] ? (nw[5] + ' мс, последний ответ ' + (nw[6] >= 0 ? nw[6] + ' с назад' : '—')) : 'ответов ещё не было (сторож не активен)');
+  diagRow(box, 'Восстановлений сети (веб-сервер / Wi-Fi / перезапуск радио)', nw[7] + ' / ' + nw[8] + ' / ' + nw[9]);
+  if (nw[10] >= 0) diagRow(box, 'Последнее восстановление', 'ступень ' + nw[11] + ', ' + fmtDur(nw[10]) + ' назад');
+  diagRow(box, 'Веб-запросов обслужено', nw[12] + (nw[13] >= 0 ? ', последний ' + fmtDur(nw[13]) + ' назад' : ''));
+  diagRow(box, 'Энергосбережение Wi-Fi', nw[14] === 0 ? 'отключено' : nw[14] > 0 ? 'ВКЛЮЧЕНО (режим ' + nw[14] + ')' : 'нет данных');
+
+  sect(box, 'Датчики температуры');
+  d.sn.forEach(function(r, i) {
+    // r: [найден, ошибок подряд, попыток переинициализации, обрывов связи, ответов 85 °C, переинициализаций всего, спасено повтором]
+    diagRow(box, SENSOR_NAMES[i], (r[0] ? 'найден' : 'НЕ найден') + '; ошибок подряд ' + r[1] + '; обрывов ' + r[3] + '; спасено повтором ' + r[6] + '; ответов 85 °C ' + r[4] + '; переинициализаций ' + r[5]);
+  });
+
+  sect(box, 'Помехи и ток');
+  diagRow(box, 'Энкодер: прерываний / невозможных переходов', d.en[0] + ' / ' + d.en[1]);
+  diagRow(box, 'Датчик тока: шумовой уровень', d.cs[1] ? (d.cs[0] + ' ед. АЦП') : 'не откалиброван');
+
+  sect(box, 'Система');
+  diagRow(box, 'Чип', d.chip + ', ревизия ' + d.sy[1] + ', ' + d.sy[0] + ' МГц, flash ' + d.sy[2] + ' МБ');
+  diagRow(box, 'Прошивка в памяти', d.sy[3] + ' КБ (свободно ' + d.sy[4] + ' КБ)');
+  diagRow(box, 'SDK', d.sdk);
+
+  sect(box, 'События (сверху - самые свежие)');
+  if (d.ev.length === 0) {
+    diagRow(box, 'События', 'пока нет');
+  } else {
+    d.ev.forEach(function(e) {
+      const ev = document.createElement('div');
+      ev.className = 'ev';
+      const when = e[1] ? fmtTime(e[1]) : ('через ' + fmtDur(e[0]) + ' после запуска');
+      const head = document.createElement('strong');
+      head.textContent = when;
+      ev.appendChild(head);
+      const body = document.createElement('div');
+      body.textContent = eventText(e);
+      ev.appendChild(body);
+      box.appendChild(ev);
+    });
+  }
+  if (d.sy[12] > 0) diagRow(box, 'Подавлено повторов событий', d.sy[12]);
+
+  sect(box, 'Сбросы');
+  const parts = [];
+  d.cnt.forEach(function(n, i) { if (n > 0) parts.push(reasonName(i) + ': ' + n); });
+  diagRow(box, 'Сбросов по типам', parts.length ? parts.join('; ') : 'нет данных');
+
+  const h = document.createElement('h3');
+  h.textContent = 'Журнал перезагрузок (сверху - самая свежая)';
+  box.appendChild(h);
+  if (d.log.length === 0) {
+    diagRow(box, 'Журнал', 'пуст');
+    return;
+  }
+  d.log.forEach(function(r, i) {
+    // r: [причина, этап, источник, эпоха, аптайм, минПамять, максЦикл, воздух, флаги, аварии]
+    const ev = document.createElement('div');
+    ev.className = 'ev';
+    const head = document.createElement('strong');
+    head.textContent = (i + 1) + '. ' + reasonName(r[0]) + (i === 0 ? ' (этим сбросом начался текущий запуск)' : '');
+    ev.appendChild(head);
+    const body = document.createElement('div');
+    if (r[2] === 0) {
+      body.textContent = 'данных о предыдущем запуске нет';
+    } else {
+      const lines = [];
+      lines.push('предыдущий запуск проработал ' + fmtDur(r[4]));
+      lines.push(r[3] ? ('последняя активность: ' + fmtTime(r[3]) + (r[2] === 2 ? ' (+/- 10 мин)' : '')) : 'время последней активности неизвестно (не было NTP)');
+      lines.push('место в программе: ' + (STAGE_NAMES[r[1]] !== undefined ? STAGE_NAMES[r[1]] : r[1]));
+      lines.push('нагрев: SSR ' + ((r[8] & 1) ? 'включён' : 'выключен') + ', ЭМР ' + ((r[8] & 2) ? 'замкнут' : 'разомкнут'));
+      lines.push('воздух: ' + (r[7] === -1270 ? 'нет данных' : (r[7] / 10).toFixed(1) + ' °C'));
+      lines.push('минимум памяти: ' + kb(r[5]) + ' КБ, самая долгая итерация: ' + r[6] + ' мс');
+      if (r[9]) lines.push('аварии: ' + alarmText(r[9]));
+      body.textContent = lines.join('; ');
+    }
+    ev.appendChild(body);
+    box.appendChild(ev);
+  });
+}
+
+function updateDiag() {
+  fetch('/api/diag').then(function(r) {
+    if (!r.ok) throw new Error('diag HTTP ' + r.status);
+    return r.json();
+  }).then(renderDiag).catch(function() { /* повторим на следующем тике */ });
+}
+
+setInterval(updateDiag, 30000);
+updateDiag();
+</script>
+</body>
+</html>

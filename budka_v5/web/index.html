@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Будка</title>
+<style>
+  body { font-family: sans-serif; background:#111; color:#eee; margin:0; padding:16px; }
+  .card { background:#222; border-radius:12px; padding:16px; margin-bottom:14px; max-width:420px; margin-left:auto; margin-right:auto; }
+  .row { display:flex; justify-content:space-between; padding:7px 0; font-size:19px; border-bottom:1px solid #333; }
+  .row:last-child { border-bottom:none; }
+  .label-blue { color:#4da6ff; }
+  .label-white { color:#fff; }
+  .label-red { color:#ff5c5c; }
+  .label-orange { color:#ffa64d; }
+  .v-blue { color:#4da6ff; font-weight:bold; }
+  .v-white { color:#fff; font-weight:bold; }
+  .v-red { color:#ff5c5c; font-weight:bold; }
+  .v-orange { color:#ffa64d; font-weight:bold; }
+  .status { font-size:19px; margin:8px 0 0 0; text-align:center; padding:8px; border-radius:8px; background:#333; font-weight:bold; }
+  .status-on { color:#ff5c5c; }
+  .status-off { color:#2ecc71; }
+  .status-pause { color:#ffd400; }
+  .alarm { color:#111; background:#ffcc00; font-size:15px; margin:5px 0; padding:6px 8px; border-radius:6px; font-weight:bold; }
+  .noalarm { color:#2ecc71; text-align:center; padding:4px; font-weight:bold; }
+  input[type=range] { width:100%; height:38px; margin:14px 0 6px 0; }
+  button { width:100%; padding:16px; font-size:19px; background:#2a6df5; color:#fff; border:none; border-radius:10px; margin-top:4px; }
+  button.pending { background:#2ecc71; }
+  button:active { background:#1e54c4; }
+  button.secondary { background:#444; }
+  button.secondary:active { background:#333; }
+  .title { background:#3a3a3a; margin:-16px -16px 14px -16px; padding:16px; text-align:center; border-radius:12px 12px 0 0; font-size:26px; color:#fff; font-weight:bold; }
+  .subtitle { margin:0 0 10px 0; font-size:20px; }
+  #setpointVal { font-size:32px; text-align:center; margin:4px 0; font-weight:bold; }
+  .ota-banner { background:#2a4d3a; border:1px solid #2ecc71; border-radius:10px; padding:14px; margin-bottom:14px; max-width:420px; margin-left:auto; margin-right:auto; display:none; }
+  .ota-banner.show { display:block; }
+  .ota-banner .ota-text { font-size:16px; margin-bottom:10px; text-align:center; }
+  .ota-row { display:flex; gap:8px; }
+  .ota-row button { margin-top:0; }
+  .ota-decline { background:#555; }
+  .ota-decline:active { background:#444; }
+</style>
+</head>
+<body>
+  <div class="ota-banner" id="otaBanner">
+    <div class="ota-text" id="otaText">Доступна новая версия</div>
+    <div class="ota-row">
+      <button onclick="confirmOta()">Обновить</button>
+      <button class="ota-decline" onclick="declineOta()">Отклонить</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="title">Будка</div>
+    <div class="row"><span class="label-blue">Снаружи:</span><span id="outside" class="v-blue">--.-</span></div>
+    <div class="row"><span class="label-white">Внутри:</span><span id="air" class="v-white">--.-</span></div>
+    <div class="row"><span class="label-red">Внизу:</span><span id="mat" class="v-red">--.-</span></div>
+    <div class="row"><span class="label-orange">Ток нагревателя:</span><span id="current" class="v-orange">--.-</span></div>
+    <div class="status" id="heating">Нагрев: ---</div>
+  </div>
+  <div class="card">
+    <div id="alarmsBlock"><div class="noalarm">...</div></div>
+  </div>
+  <div class="card">
+    <h2 class="subtitle">Заданная температура</h2>
+    <div id="setpointVal">--&deg;C</div>
+    <input type="range" id="slider" min="5" max="30" value="16" step="1">
+    <button id="applyBtn" onclick="applySetpoint()">Применить</button>
+    <button class="secondary" onclick="location.href='/graphs'">Графики</button>
+  </div>
+<script>
+let pendingSetpoint = null;
+let applyTimeoutHandle = null;
+const APPLY_TIMEOUT_MS = 10000;
+
+function updateStatus() {
+  fetch('/api/status').then(function(r){ return r.json(); }).then(function(d){
+    document.getElementById('outside').textContent = d.outside + (d.outsideError ? ' ?' : '');
+    document.getElementById('air').textContent = d.air + (d.airError ? ' ?' : '');
+    document.getElementById('mat').textContent = d.mat + (d.matError ? ' ?' : '');
+    document.getElementById('current').textContent = d.current + ' А';
+    let heatingEl = document.getElementById('heating');
+    let hTxt = d.pause ? ('ПАУЗА, ещё ' + d.heatMin + ' мин')
+             : d.heating ? ('ВКЛ, ' + d.heatMin + ' мин')
+             : 'ВЫКЛ';
+    heatingEl.textContent = 'Нагрев: ' + hTxt + (d.emergency ? ' (АВАРИЙНЫЙ РЕЖИМ)' : '');
+    heatingEl.classList.toggle('status-on', d.heating && !d.pause);
+    heatingEl.classList.toggle('status-pause', !!d.pause);
+    heatingEl.classList.toggle('status-off', !d.heating && !d.pause);
+
+    let alarmsBlock = document.getElementById('alarmsBlock');
+    if (d.alarms.length === 0) {
+      alarmsBlock.innerHTML = '<div class="noalarm">Аварий нет</div>';
+    } else {
+      let html = '';
+      for (let i = 0; i < d.alarms.length; i++) {
+        html += '<div class="alarm">' + d.alarms[i] + '</div>';
+      }
+      alarmsBlock.innerHTML = html;
+    }
+
+    if (pendingSetpoint === null) {
+      document.getElementById('slider').value = d.setpoint;
+      document.getElementById('setpointVal').textContent = d.setpoint + '\u00B0C';
+    }
+
+    let otaBanner = document.getElementById('otaBanner');
+    let otaText = document.getElementById('otaText');
+    if (d.otaInProgress) {
+      otaBanner.classList.add('show');
+      otaText.textContent = 'Идёт обновление... устройство перезагрузится';
+      otaBanner.querySelectorAll('button').forEach(function(b) { b.disabled = true; });
+    } else if (d.otaAvailable) {
+      otaBanner.classList.add('show');
+      otaText.textContent = 'Доступна версия ' + d.otaVersion + ' (сейчас: ' + d.otaCurrentVersion + ')';
+      otaBanner.querySelectorAll('button').forEach(function(b) { b.disabled = false; });
+    } else {
+      otaBanner.classList.remove('show');
+    }
+  });
+}
+
+function confirmOta() {
+  // ВАЖНО: после этого запроса контроллер сразу переходит к скачиванию и
+  // прошивке новой версии - это БЛОКИРУЮЩАЯ операция (см. performFirmwareUpdate()
+  // в прошивке), и пока она идёт, устройство физически не может отвечать ни
+  // на какие HTTP-запросы, включая обычный опрос /api/status. Поэтому не
+  // ждём ответа сервера, а сразу показываем уведомление здесь же, на
+  // клиенте, иначе страница будет просто выглядеть "зависшей".
+  document.getElementById('otaText').textContent =
+    'Идёт обновление прошивки... контроллер перезагрузится, страница обновится автоматически';
+  document.getElementById('otaBanner').querySelectorAll('button').forEach(function(b) { b.disabled = true; });
+
+  clearInterval(statusPollHandle); // обычный опрос бессмыслен, пока сервер занят/перезагружается
+
+  fetch('/api/ota/confirm', { method: 'POST' }).catch(function() {});
+
+  // ждём, пока контроллер закончит прошивку и перезагрузится, и периодически
+  // пробуем достучаться до него - как только ответит, перезагружаем страницу
+  // (она подхватит уже новую версию через /api/status)
+  setTimeout(function retryAfterReboot() {
+    fetch('/api/status').then(function() { location.reload(); })
+      .catch(function() { setTimeout(retryAfterReboot, 3000); });
+  }, 15000);
+}
+
+function declineOta() {
+  fetch('/api/ota/decline', { method: 'POST' }).then(function() {
+    document.getElementById('otaBanner').classList.remove('show');
+  });
+}
+
+document.getElementById('slider').addEventListener('input', function() {
+  pendingSetpoint = this.value;
+  document.getElementById('setpointVal').textContent = this.value + '\u00B0C';
+  document.getElementById('applyBtn').classList.add('pending');
+
+  if (applyTimeoutHandle) clearTimeout(applyTimeoutHandle);
+  applyTimeoutHandle = setTimeout(function() {
+    // кнопка не нажата за отведённое время - откатываем к текущему значению с сервера
+    pendingSetpoint = null;
+    document.getElementById('applyBtn').classList.remove('pending');
+    applyTimeoutHandle = null;
+    updateStatus();
+  }, APPLY_TIMEOUT_MS);
+});
+
+function applySetpoint() {
+  let val = document.getElementById('slider').value;
+  fetch('/api/setpoint?value=' + val, { method: 'POST' }).then(function(){
+    pendingSetpoint = null;
+    document.getElementById('applyBtn').classList.remove('pending');
+    if (applyTimeoutHandle) {
+      clearTimeout(applyTimeoutHandle);
+      applyTimeoutHandle = null;
+    }
+  });
+}
+
+let statusPollHandle = setInterval(updateStatus, 3000);
+updateStatus();
+</script>
+</body>
+</html>
