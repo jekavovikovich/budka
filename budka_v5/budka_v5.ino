@@ -929,11 +929,30 @@ unsigned long tpMatStartMs = 0;
 unsigned long tpAirStartMs = 0;
 unsigned long tpOutStartMs = 0;
 
+// Повторное чтение при сбое связи. Результат конверсии хранится в памяти
+// датчика (scratchpad) до следующей конверсии, поэтому при ответе "нет связи"
+// (-127: нет ответа на сброс шины или не сошлась CRC - обычно разовая помеха)
+// его можно сразу перечитать. Ответ 85 °C (датчик перезагрузился по питанию)
+// НЕ повторяем: перечитывание вернёт то же 85, нужна новая конверсия.
+// Каждое чтение ~10 мс, т.е. в худшем случае +20 мс на датчик.
+const uint8_t SENSOR_READ_RETRIES = 2;  // дополнительных попыток после первой неудачной
+uint32_t diagSensorRetryOk[3];          // сколько чтений спасено повтором (для /diag)
+
+int16_t readTempWithRetry(DallasTemperature &ds, DeviceAddress &addr, uint8_t idx) {
+  int16_t raw = ds.getTemp(addr);
+  for (uint8_t i = 0; i < SENSOR_READ_RETRIES && raw == DEVICE_DISCONNECTED_RAW; i++) {
+    delayMicroseconds(500); // короткая пауза, чтобы шина успокоилась после сбоя
+    raw = ds.getTemp(addr);
+    if (raw != DEVICE_DISCONNECTED_RAW) diagSensorRetryOk[idx]++;
+  }
+  return raw;
+}
+
 // Считывает результат конверсии со всех трёх датчиков (вызывается один раз
 // в конце цикла опроса, когда все конверсии уже гарантированно завершены).
 void readAllTemperatureResults() {
   if (matFound) {
-    int16_t raw = dsMat.getTemp(addrMat);
+    int16_t raw = readTempWithRetry(dsMat, addrMat, 0);
     if (!isPlausibleRaw(raw)) {
       tempMatError = true; // старое значение tempMat НЕ трогаем
       diagSensorBad(0, raw);
@@ -976,7 +995,7 @@ void readAllTemperatureResults() {
   }
 
   if (airFound) {
-    int16_t raw = dsAir.getTemp(addrAir);
+    int16_t raw = readTempWithRetry(dsAir, addrAir, 1);
     if (!isPlausibleRaw(raw)) {
       tempAirError = true;
       diagSensorBad(1, raw);
@@ -1009,7 +1028,7 @@ void readAllTemperatureResults() {
   }
 
   if (outFound) {
-    int16_t raw = dsOut.getTemp(addrOut);
+    int16_t raw = readTempWithRetry(dsOut, addrOut, 2);
     if (!isPlausibleRaw(raw)) {
       tempOutError = true;
       diagSensorBad(2, raw);
@@ -2615,7 +2634,7 @@ void handleApiDiag() {
     for (uint8_t i = 0; i < 3; i++) {
       if (i) js += ',';
       js += '['; js += (fnd[i] ? 1 : 0); js += ','; js += streak[i]; js += ','; js += att[i]; js += ',';
-      js += diagSensorDisc[i]; js += ','; js += diagSensorPor[i]; js += ','; js += diagSensorReinits[i]; js += ']';
+      js += diagSensorDisc[i]; js += ','; js += diagSensorPor[i]; js += ','; js += diagSensorReinits[i]; js += ','; js += diagSensorRetryOk[i]; js += ']';
     }
   }
   js += F("],\"en\":["); js += encoderIsrCount; js += ','; js += encoderInvalidCount;
@@ -2919,7 +2938,7 @@ void updateNetWatchdog() {
 // Версия ЭТОЙ прошивки - обновляйте вручную перед каждой новой компиляцией
 // и публикацией в репозиторий (простой формат X.Y.Z, сравнение ниже это
 // подразумевает).
-const char* FIRMWARE_VERSION = "1.1.12";
+const char* FIRMWARE_VERSION = "1.1.13";
 
 // Стартовый экран с версией прошивки - переменные состояния объявлены
 // раньше по файлу (см. рядом с lastRenderedMode), т.к. используются в
@@ -4509,8 +4528,8 @@ function renderDiag(d) {
 
   sect(box, 'Датчики температуры');
   d.sn.forEach(function(r, i) {
-    // r: [найден, ошибок подряд, попыток переинициализации, обрывов связи, ответов 85 °C, переинициализаций всего]
-    diagRow(box, SENSOR_NAMES[i], (r[0] ? 'найден' : 'НЕ найден') + '; ошибок подряд ' + r[1] + '; обрывов ' + r[3] + '; ответов 85 °C ' + r[4] + '; переинициализаций ' + r[5]);
+    // r: [найден, ошибок подряд, попыток переинициализации, обрывов связи, ответов 85 °C, переинициализаций всего, спасено повтором]
+    diagRow(box, SENSOR_NAMES[i], (r[0] ? 'найден' : 'НЕ найден') + '; ошибок подряд ' + r[1] + '; обрывов ' + r[3] + '; спасено повтором ' + r[6] + '; ответов 85 °C ' + r[4] + '; переинициализаций ' + r[5]);
   });
 
   sect(box, 'Помехи и ток');
