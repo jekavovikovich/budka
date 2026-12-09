@@ -2919,7 +2919,7 @@ void updateNetWatchdog() {
 // Версия ЭТОЙ прошивки - обновляйте вручную перед каждой новой компиляцией
 // и публикацией в репозиторий (простой формат X.Y.Z, сравнение ниже это
 // подразумевает).
-const char* FIRMWARE_VERSION = "1.1.11";
+const char* FIRMWARE_VERSION = "1.1.12";
 
 // Стартовый экран с версией прошивки - переменные состояния объявлены
 // раньше по файлу (см. рядом с lastRenderedMode), т.к. используются в
@@ -2945,6 +2945,12 @@ bool otaUpdateInProgress = false;
 bool otaConfirmedTriggered = false; // выставляется из веб-обработчика, обрабатывается в loop()
 unsigned long lastOtaCheckMs = 0;
 bool otaCheckedOnce = false;
+
+// Ручная проверка обновления кнопкой на странице "Диагностика" (/api/ota/check).
+// otaManualState: 0 - не запускалась, 1 - идёт, 2 - найдена новая версия,
+// 3 - уже стоит последняя, 4 - ошибка (нет связи с GitHub / не удалось запустить)
+uint8_t otaManualState = 0;
+bool otaManualPending = false; // следующий результат фоновой проверки - ответ на ручной запрос
 
 // Простое посемверное сравнение "X.Y.Z" - без внешних библиотек. Возвращает
 // true, если remoteVersion СТРОГО новее currentVersion.
@@ -3053,17 +3059,24 @@ void processOtaCheckResult() {
   if (!otaCheckResultReady) return;
   otaCheckResultReady = false;
   diagEvent(EV_OTA_CHECK, otaCheckResultOk ? 1 : 2, (int32_t)diagOtaCheckLastMs);
-  if (!otaCheckResultOk) return; // как и раньше: при неудаче баннер не меняем
+  bool manual = otaManualPending;
+  otaManualPending = false;
+  if (!otaCheckResultOk) { // как и раньше: при неудаче баннер не меняем
+    if (manual) otaManualState = 4;
+    return;
+  }
 
   String remoteVersion = String(otaCheckRemoteVersion);
+  otaAvailableVersion = remoteVersion; // для ручной проверки показываем версию на GitHub в любом случае
   if (isVersionNewer(remoteVersion, FIRMWARE_VERSION)) {
-    String declined = loadOtaDeclinedVersion();
-    if (declined != remoteVersion) {
+    // при ручной проверке ранее отклонённая версия тоже предлагается
+    if (manual || loadOtaDeclinedVersion() != remoteVersion) {
       otaUpdateAvailable = true;
-      otaAvailableVersion = remoteVersion;
     }
+    if (manual) otaManualState = 2;
   } else {
     otaUpdateAvailable = false;
+    if (manual) otaManualState = 3;
   }
 }
 
@@ -3592,6 +3605,49 @@ void handleApiOtaDecline() {
     otaUpdateAvailable = false;
   }
   server.send(200, "text/plain", "OK");
+}
+
+// Кнопка "Проверить обновления" (страница "Диагностика"): запускает ту же
+// фоновую проверку версии, что и суточная (не блокирует loop()). Результат
+// страница забирает через /api/ota/state; установка - через /api/ota/confirm.
+void handleApiOtaCheck() {
+  webTouch();
+  if (otaUpdateInProgress) {
+    server.send(409, "text/plain", "Update in progress");
+    return;
+  }
+  otaManualPending = true;
+  otaManualState = 1;
+  checkForFirmwareUpdate(); // если проверка уже идёт - просто дождёмся её результата
+  if (!otaCheckTaskRunning) { // не запустилась (нет Wi-Fi / не хватило памяти)
+    otaManualPending = false;
+    otaManualState = 4;
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handleApiOtaState() {
+  webTouch();
+  String json = "{\"state\":" + String(otaManualState) +
+                ",\"current\":\"" + String(FIRMWARE_VERSION) +
+                "\",\"remote\":\"" + otaAvailableVersion +
+                "\",\"available\":" + String(otaUpdateAvailable ? "true" : "false") +
+                ",\"updating\":" + String(otaUpdateInProgress ? "true" : "false") + "}";
+  server.send(200, "application/json", json);
+}
+
+// Кнопка "Перезапуск" (страница "Диагностика"): сам перезапуск выполняется
+// из loop() через RESTART_DELAY_MS, чтобы браузер успел получить ответ.
+// В журнале перезагрузок он отображается как "программный перезапуск".
+const unsigned long RESTART_DELAY_MS = 500;
+bool restartRequested = false;
+unsigned long restartRequestMs = 0;
+
+void handleApiRestart() {
+  webTouch();
+  restartRequested = true;
+  restartRequestMs = millis();
+  server.send(200, "text/plain", "OK, restarting...");
 }
 
 // ---------------------------------------------------------------------------
@@ -4245,7 +4301,97 @@ const char DIAG_HTML[] PROGMEM = R"HTMLPAGE(
   <div class="card">
     <button onclick="location.href='/graphs'">Графики</button>
   </div>
+  <div class="card">
+    <button id="otaBtn" onclick="manualOtaCheck()">Проверить обновления</button>
+    <div class="info" id="otaMsg">&nbsp;</div>
+    <button id="rstBtn" style="background:#7a2626;margin-top:14px" onclick="manualRestart()">Перезапуск</button>
+    <div class="info" id="rstMsg">&nbsp;</div>
+  </div>
 <script>
+// --- кнопки "Проверить обновления" и "Перезапуск" ---
+function fetchT(url, opts, ms) { // fetch с тайм-аутом: пока контроллер занят/перезагружается, запросы висят
+  const c = new AbortController();
+  const t = setTimeout(function() { c.abort(); }, ms || 4000);
+  opts = opts || {};
+  opts.signal = c.signal;
+  return fetch(url, opts).finally(function() { clearTimeout(t); });
+}
+function setMsg(id, t) { document.getElementById(id).textContent = t; }
+function btn(id, on) { const b = document.getElementById(id); b.disabled = !on; b.style.opacity = on ? '1' : '0.5'; }
+
+function manualOtaCheck() {
+  btn('otaBtn', false);
+  setMsg('otaMsg', 'проверяю наличие новой версии...');
+  fetchT('/api/ota/check', {method: 'POST'}).then(function(r) {
+    if (!r.ok) throw new Error();
+    setTimeout(function() { pollOtaState(0); }, 1000);
+  }).catch(function() { setMsg('otaMsg', 'не удалось запустить проверку'); btn('otaBtn', true); });
+}
+function pollOtaState(n) {
+  fetchT('/api/ota/state').then(function(r) { return r.json(); }).then(function(s) {
+    if (s.state === 1 && n < 30) { setTimeout(function() { pollOtaState(n + 1); }, 1000); return; }
+    btn('otaBtn', true);
+    if (s.state === 2) {
+      setMsg('otaMsg', 'доступна версия ' + s.remote + ' (установлена ' + s.current + ')');
+      if (confirm('Найдена новая прошивка ' + s.remote + ' (сейчас ' + s.current + ').\nУстановить? На время загрузки нагрев выключится, затем контроллер перезагрузится.')) installOta(s.remote);
+    } else if (s.state === 3) {
+      setMsg('otaMsg', 'установлена последняя версия ' + s.current);
+    } else if (s.state === 4) {
+      setMsg('otaMsg', 'ошибка проверки: нет связи с GitHub');
+    } else {
+      setMsg('otaMsg', 'проверка не завершилась, попробуйте ещё раз');
+    }
+  }).catch(function() {
+    if (n < 30) { setTimeout(function() { pollOtaState(n + 1); }, 1000); return; }
+    setMsg('otaMsg', 'нет ответа от контроллера'); btn('otaBtn', true);
+  });
+}
+function installOta(v) {
+  btn('otaBtn', false); btn('rstBtn', false);
+  setMsg('otaMsg', 'загрузка и установка ' + v + '... (до 1-2 минут, не закрывайте страницу)');
+  fetchT('/api/ota/confirm', {method: 'POST'}).then(function(r) {
+    if (!r.ok) throw new Error();
+    waitOtaDone(v, 0);
+  }).catch(function() { setMsg('otaMsg', 'не удалось начать установку'); btn('otaBtn', true); btn('rstBtn', true); });
+}
+function waitOtaDone(v, n) {
+  setTimeout(function() {
+    fetchT('/api/status').then(function(r) { return r.json(); }).then(function(s) {
+      if (s.otaCurrentVersion === v) {
+        setMsg('otaMsg', 'прошивка обновлена до ' + v);
+        setTimeout(function() { location.reload(); }, 2000);
+      } else if (!s.otaInProgress && n >= 3) {
+        setMsg('otaMsg', 'установка не удалась, работает прежняя версия ' + s.otaCurrentVersion);
+        btn('otaBtn', true); btn('rstBtn', true);
+      } else if (n < 60) { waitOtaDone(v, n + 1); }
+      else { setMsg('otaMsg', 'нет ответа от контроллера'); btn('otaBtn', true); btn('rstBtn', true); }
+    }).catch(function() {
+      if (n < 60) { waitOtaDone(v, n + 1); return; }
+      setMsg('otaMsg', 'нет ответа от контроллера'); btn('otaBtn', true); btn('rstBtn', true);
+    });
+  }, 3000);
+}
+
+function manualRestart() {
+  if (!confirm('Перезагрузить контроллер?\nНагрев выключится и снова включится примерно через 30 секунд после запуска.')) return;
+  btn('rstBtn', false); btn('otaBtn', false);
+  setMsg('rstMsg', 'перезагрузка...');
+  fetchT('/api/restart', {method: 'POST'}).then(function(r) {
+    if (!r.ok) throw new Error();
+    setTimeout(function() { waitBack(0); }, 6000);
+  }).catch(function() { setMsg('rstMsg', 'не удалось отправить команду'); btn('rstBtn', true); btn('otaBtn', true); });
+}
+function waitBack(n) {
+  fetchT('/api/status').then(function(r) {
+    if (!r.ok) throw new Error();
+    setMsg('rstMsg', 'контроллер снова в сети');
+    setTimeout(function() { location.reload(); }, 1500);
+  }).catch(function() {
+    if (n < 60) { setTimeout(function() { waitBack(n + 1); }, 3000); return; }
+    setMsg('rstMsg', 'контроллер не отвечает уже 3 минуты'); btn('rstBtn', true); btn('otaBtn', true);
+  });
+}
+
 // --- блок "Диагностика": причина последнего сброса, время работы, журнал
 // перезагрузок (данные отдаёт /api/diag) ---
 const STAGE_NAMES = ['основной цикл', 'кнопки/энкодер', 'Wi-Fi/время', 'проверка версии OTA',
@@ -4467,6 +4613,9 @@ void setupWebServer() {
   server.on("/api/setpoint", HTTP_POST, handleApiSetpoint);
   server.on("/api/ota/confirm", HTTP_POST, handleApiOtaConfirm);
   server.on("/api/ota/decline", HTTP_POST, handleApiOtaDecline);
+  server.on("/api/ota/check", HTTP_POST, handleApiOtaCheck);
+  server.on("/api/ota/state", HTTP_GET, handleApiOtaState);
+  server.on("/api/restart", HTTP_POST, handleApiRestart);
   // ВАЖНО: server.begin() здесь НЕ вызывается - только регистрация
   // маршрутов. Сам сервер поднимается позже, только когда Wi-Fi реально
   // подключится (см. updateWifiConnection()) - без сети поднимать его
@@ -4629,6 +4778,16 @@ void loop() {
   if (otaConfirmedTriggered && !otaCheckTaskRunning) { // флаг подождёт, пока закончится фоновая проверка версии
     otaConfirmedTriggered = false;
     performFirmwareUpdate();
+  }
+
+  // перезапуск по кнопке с веб-страницы (см. handleApiRestart()):
+  // нагрев выключаем заранее, после старта сработают штатные задержки
+  // EMR_STARTUP_DELAY_MS / SSR_STARTUP_DELAY_MS
+  if (restartRequested && (millis() - restartRequestMs >= RESTART_DELAY_MS)) {
+    ssrState = false;
+    digitalWrite(PIN_SSR, SSR_INACTIVE_LEVEL);
+    diagBusyClear(); // перезапуск штатный, не зависание
+    ESP.restart();
   }
 
   unsigned long now = millis();
