@@ -59,6 +59,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include "time.h"
+#include "esp_sntp.h"   // sntp_set_sync_interval() - период опроса NTP
 // WiFiManager (tzapu) - СТОРОННЯЯ библиотека, не входит в ядро ESP32.
 // Установить через Arduino IDE: Sketch -> Include Library -> Manage Libraries -> "WiFiManager" (tzapu).
 // Используется для captive-портала настройки Wi-Fi (см. блок НАСТРОЙКА WI-FI ниже).
@@ -141,9 +142,16 @@ unsigned long wifiStateChangeMs = 0;
 // переключать не нужно. Если правило перехода в стране изменится
 // законодательно - потребуется обновить только эту строку.
 const char* TZ_UKRAINE = "EET-2EEST,M3.5.0/3,M10.5.0/4";
-const char* NTP_SERVER_1 = "pool.ntp.org";
-const char* NTP_SERVER_2 = "time.nist.gov";
-const unsigned long TIME_RESYNC_INTERVAL_MS = 24UL * 60UL * 60UL * 1000UL; // раз в сутки
+// Основной NTP - MikroTik в локальной сети (быстро, не зависит от интернета).
+// Запасной pool.ntp.org - используется SNTP-клиентом только если MikroTik не ответил.
+const char* NTP_SERVER_1 = "192.168.100.1";
+const char* NTP_SERVER_2 = "pool.ntp.org";
+// Как часто SNTP-клиент ESP32 сам опрашивает сервер. Кварц ESP32 уходит на
+// единицы секунд в сутки - при опросе раз в час ошибка < 1 с, а запрос к
+// локальному MikroTik ничего не стоит.
+const uint32_t NTP_SYNC_INTERVAL_MS = 60UL * 60UL * 1000UL; // раз в час
+// Полный перезапуск SNTP-клиента (на случай, если он "застрял") - раз в сутки.
+const unsigned long TIME_RESYNC_INTERVAL_MS = 24UL * 60UL * 60UL * 1000UL;
 
 bool timeSynced = false;          // true - только если реальное время реально получено
 bool timeSyncRequested = false;   // true - как только первая попытка была сделана (см. updateTimeSync())
@@ -2943,7 +2951,7 @@ void updateNetWatchdog() {
 // Версия ЭТОЙ прошивки - обновляйте вручную перед каждой новой компиляцией
 // и публикацией в репозиторий (простой формат X.Y.Z, сравнение ниже это
 // подразумевает).
-const char* FIRMWARE_VERSION = "1.1.14";
+const char* FIRMWARE_VERSION = "1.1.15";
 
 // Стартовый экран с версией прошивки - переменные состояния объявлены
 // раньше по файлу (см. рядом с lastRenderedMode), т.к. используются в
@@ -3188,6 +3196,7 @@ void performFirmwareUpdate() {
 // он только настраивает фоновый SNTP-клиент; реальная синхронизация
 // происходит в фоне, готовность проверяется отдельно через isTimeSynced().
 void requestTimeSync() {
+  sntp_set_sync_interval(NTP_SYNC_INTERVAL_MS); // период автоопроса (по умолчанию в ядре - 1 час)
   configTzTime(TZ_UKRAINE, NTP_SERVER_1, NTP_SERVER_2);
   lastTimeSyncMs = millis();
 }
