@@ -2598,7 +2598,9 @@ void handleApiDiag() {
   webTouch();
   String js;
   js.reserve(4200);
-  js += F("{\"up\":");   js += diagUptimeSec();
+  js += F("{\"fw\":\""); js += FIRMWARE_VERSION;          // версия прошивки (шапка страницы)
+  js += F("\",\"fwb\":\""); js += F(__DATE__ " " __TIME__); // дата сборки
+  js += F("\",\"up\":");   js += diagUptimeSec();
   js += F(",\"now\":");  js += (timeSynced ? (uint32_t)time(nullptr) : 0u);
   js += F(",\"rr\":");   js += diagResetReason;
   js += F(",\"heap\":[");
@@ -2938,7 +2940,7 @@ void updateNetWatchdog() {
 // Версия ЭТОЙ прошивки - обновляйте вручную перед каждой новой компиляцией
 // и публикацией в репозиторий (простой формат X.Y.Z, сравнение ниже это
 // подразумевает).
-const char* FIRMWARE_VERSION = "1.1.16";
+const char* FIRMWARE_VERSION = "1.2.0";
 
 // Стартовый экран с версией прошивки - переменные состояния объявлены
 // раньше по файлу (см. рядом с lastRenderedMode), т.к. используются в

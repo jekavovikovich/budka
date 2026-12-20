@@ -16,12 +16,14 @@
   .diag .kv span { text-align:right; }
   .diag .ev { font-size:13px; color:#ccc; padding:7px 0; border-bottom:1px solid #2c2c2c; line-height:1.4; }
   .diag .ev strong { color:#fff; }
+  .fwver { text-align:center; font-size:16px; color:#8fd18f; margin:-4px 0 10px 0; }
   .diag h3 { font-size:15px; color:#ccc; margin:14px 0 4px 0; }
 </style>
 </head>
 <body>
   <div class="card">
     <div class="title">Диагностика</div>
+    <div class="fwver" id="fwVer">прошивка: ...</div>
     <div class="diag" id="diagBody">...</div>
     <div class="info">обновляется раз в 30 секунд</div>
   </div>
@@ -194,6 +196,7 @@ function sect(box, title) {
 }
 
 function renderDiag(d) {
+  document.getElementById('fwVer').textContent = 'Прошивка v' + d.fw + ' (сборка ' + d.fwb + ')';
   const box = document.getElementById('diagBody');
   while (box.firstChild) box.removeChild(box.firstChild);
 
